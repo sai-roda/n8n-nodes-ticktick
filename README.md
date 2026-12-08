@@ -60,7 +60,7 @@ TickTick often answers `username_password_not_match` and puts the account email 
 
 **TickTick Trigger**
 
-The trigger polls for newly created tasks. It is not offered as an AI tool. The TickTick action node still is.
+The trigger polls for newly created tasks (V1 or V2 API) or completed tasks (V2 Session API only), with optional project and assignee filters. It is not offered as an AI tool. The TickTick action node still is.
 
 ## Resources
 

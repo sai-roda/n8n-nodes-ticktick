@@ -1,3 +1,4 @@
+import { DateTime } from "luxon";
 import type {
 	IDataObject,
 	ILoadOptionsFunctions,
@@ -13,8 +14,9 @@ import {
 	tickTickApiRequest,
 	tickTickApiRequestV2,
 } from "./helpers/apiRequest";
-import { ENDPOINTS } from "./helpers/constants";
+import { ENDPOINTS, TASK_STATUS } from "./helpers/constants";
 import { testTickTickSessionApi } from "./helpers/credentialTest";
+import { formatISO8601WithMillis } from "./helpers/dates";
 import {
 	getProjects,
 	searchAssigneesForSelectedProjects,
@@ -24,6 +26,8 @@ import type { Task, TaskAssignee } from "./helpers/types";
 
 interface PollStaticData extends IDataObject {
 	lastCreatedTime?: string;
+	lastCompletedTime?: string;
+	lastCompletedIds?: string[];
 }
 
 interface ProjectListItem {
@@ -65,6 +69,21 @@ function extractAssigneeId(assignee: Task["assignee"]): string | undefined {
 }
 
 const MAX_EMITTED_PER_POLL = 500;
+const COMPLETED_FETCH_LIMIT = 500;
+const COMPLETED_TO_BUFFER_MINUTES = 5;
+
+function formatCompletedQueryDate(dt: DateTime): string {
+	return dt.toUTC().toFormat("yyyy-MM-dd HH:mm:ss");
+}
+
+function compareTimestamps(a: string, b: string): number {
+	const msA = Date.parse(a);
+	const msB = Date.parse(b);
+	if (!Number.isNaN(msA) && !Number.isNaN(msB)) {
+		return msA - msB;
+	}
+	return a.localeCompare(b);
+}
 
 async function fetchTasksV1(
 	context: IPollFunctions,
@@ -110,6 +129,34 @@ async function fetchTasksV2(context: IPollFunctions): Promise<Task[]> {
 	return tasks;
 }
 
+async function fetchCompletedTasksV2(
+	context: IPollFunctions,
+	sinceCompletedTime?: string,
+): Promise<Task[]> {
+	let from = "";
+	let to = "";
+
+	if (sinceCompletedTime) {
+		const parsed = DateTime.fromISO(sinceCompletedTime, { setZone: true });
+		if (parsed.isValid) {
+			from = formatCompletedQueryDate(parsed.toUTC().minus({ seconds: 1 }));
+			to = formatCompletedQueryDate(
+				DateTime.utc().plus({ minutes: COMPLETED_TO_BUFFER_MINUTES }),
+			);
+		}
+	}
+
+	const response = await tickTickApiRequestV2.call(
+		context,
+		"GET",
+		ENDPOINTS.PROJECT_ALL_COMPLETED,
+		{},
+		{ from, to, limit: COMPLETED_FETCH_LIMIT },
+	);
+
+	return Array.isArray(response) ? (response as Task[]) : [];
+}
+
 export class TickTickTrigger implements INodeType {
 	description: INodeTypeDescription = {
 		displayName: "TickTick Trigger",
@@ -118,7 +165,7 @@ export class TickTickTrigger implements INodeType {
 		group: ["trigger"],
 		version: 1,
 		description:
-			"Polls TickTick for newly created tasks, optionally filtered by project or assignee",
+			"Polls TickTick for newly created or completed tasks, optionally filtered by project or assignee",
 		subtitle: '={{ $parameter["event"] }}',
 		defaults: {
 			name: "TickTick Trigger",
@@ -170,11 +217,29 @@ export class TickTickTrigger implements INodeType {
 				default: "taskCreated",
 				options: [
 					{
+						name: "Task Completed",
+						value: "taskCompleted",
+						description: "Trigger when tasks are completed (V2 API only)",
+					},
+					{
 						name: "Task Created",
 						value: "taskCreated",
 						description: "Trigger when new tasks are created",
 					},
 				],
+			},
+			{
+				displayName:
+					"Task Completed polling requires the Email/Password (V2 API) credential. Please select it above.",
+				name: "taskCompletedV2Notice",
+				type: "notice",
+				default: "",
+				displayOptions: {
+					show: {
+						event: ["taskCompleted"],
+						authentication: ["tickTickTokenApi", "tickTickOAuth2Api"],
+					},
+				},
 			},
 			{
 				displayName: "Options",
@@ -191,7 +256,7 @@ export class TickTickTrigger implements INodeType {
 						default: {},
 						placeholder: "Add Project",
 						description:
-							"Only emit tasks created in these projects. Leave empty to monitor all projects.",
+							"Only emit tasks in these projects. Leave empty to monitor all projects.",
 						options: [
 							{
 								name: "project",
@@ -302,7 +367,7 @@ export class TickTickTrigger implements INodeType {
 		this: IPollFunctions,
 	): Promise<INodeExecutionData[][] | null> {
 		const event = this.getNodeParameter("event") as string;
-		if (event !== "taskCreated") {
+		if (event !== "taskCreated" && event !== "taskCompleted") {
 			throw new NodeOperationError(
 				this.getNode(),
 				`Unsupported event: ${event}`,
@@ -322,6 +387,109 @@ export class TickTickTrigger implements INodeType {
 
 		const authType = getAuthenticationType(this);
 		const useV2 = authType === "tickTickSessionApi";
+
+		if (event === "taskCompleted") {
+			if (!useV2) {
+				throw new NodeOperationError(
+					this.getNode(),
+					"Polling for completed tasks requires Email/Password (V2 API) authentication.",
+				);
+			}
+
+			const staticData = this.getWorkflowStaticData("node") as PollStaticData;
+			const lastCompletedTime = staticData.lastCompletedTime;
+
+			let tasks = await fetchCompletedTasksV2(
+				this,
+				isManual ? undefined : lastCompletedTime,
+			);
+
+			if (projectIds.length > 0) {
+				const allowed = new Set(projectIds);
+				tasks = tasks.filter((t) => allowed.has(t.projectId));
+			}
+
+			if (assigneeIds.length > 0) {
+				const allowed = new Set(assigneeIds);
+				tasks = tasks.filter((t) => {
+					const id = extractAssigneeId(t.assignee);
+					return id !== undefined && allowed.has(id);
+				});
+			}
+
+			tasks = tasks.filter(
+				(t) =>
+					typeof t.completedTime === "string" &&
+					t.completedTime.length > 0 &&
+					(t.status === undefined || t.status === TASK_STATUS.COMPLETED),
+			);
+
+			tasks.sort((a, b) => {
+				const cmp = compareTimestamps(
+					a.completedTime as string,
+					b.completedTime as string,
+				);
+				if (cmp !== 0) return cmp;
+				return String(a.id ?? "").localeCompare(String(b.id ?? ""));
+			});
+
+			if (isManual) {
+				return tasks.length > 0
+					? [this.helpers.returnJsonArray(tasks.slice(-1))]
+					: null;
+			}
+
+			if (!lastCompletedTime) {
+				if (tasks.length > 0) {
+					const latestTime = tasks[tasks.length - 1].completedTime as string;
+					staticData.lastCompletedTime = latestTime;
+					staticData.lastCompletedIds = tasks
+						.filter(
+							(t) =>
+								compareTimestamps(t.completedTime as string, latestTime) === 0,
+						)
+						.map((t) => t.id);
+				} else {
+					staticData.lastCompletedTime = formatISO8601WithMillis(new Date());
+					staticData.lastCompletedIds = [];
+				}
+				return null;
+			}
+
+			const seenAtWatermark = new Set(staticData.lastCompletedIds ?? []);
+			const emitted = tasks
+				.filter((t) => {
+					const cmp = compareTimestamps(
+						t.completedTime as string,
+						lastCompletedTime,
+					);
+					if (cmp > 0) return true;
+					if (cmp === 0) return !seenAtWatermark.has(t.id);
+					return false;
+				})
+				.slice(0, MAX_EMITTED_PER_POLL);
+
+			if (emitted.length === 0) return null;
+
+			const newWatermark = emitted[emitted.length - 1].completedTime as string;
+			const newlyEmittedAtWatermark = emitted
+				.filter(
+					(t) =>
+						compareTimestamps(t.completedTime as string, newWatermark) === 0,
+				)
+				.map((t) => t.id);
+
+			if (compareTimestamps(newWatermark, lastCompletedTime) === 0) {
+				staticData.lastCompletedIds = Array.from(
+					new Set([...seenAtWatermark, ...newlyEmittedAtWatermark]),
+				);
+			} else {
+				staticData.lastCompletedTime = newWatermark;
+				staticData.lastCompletedIds = newlyEmittedAtWatermark;
+			}
+
+			return [this.helpers.returnJsonArray(emitted)];
+		}
 
 		let tasks = useV2
 			? await fetchTasksV2(this)
